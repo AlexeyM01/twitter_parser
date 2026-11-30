@@ -48,6 +48,7 @@ BLOCK_PHRASES = [
     "Tap to watch",
     "Join us in wishing",
     "Tap into",
+    "FINAL SCORES",
     # добавляйте свои фразы через запятую, например:
     # "Learn more", "Sponsored",
 ]

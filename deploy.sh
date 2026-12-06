@@ -9,8 +9,8 @@
 # =============================================================
 set -euo pipefail
 
-APP_DIR="/opt/nba-parser"
-ENV_FILE="/etc/nba-parser.env"          # куда встанет .env на сервере
+APP_DIR="/root/twitter_parser"          # должен совпадать с WorkingDirectory в twitter-parser.service
+ENV_FILE="$APP_DIR/.env"                # должен совпадать с EnvironmentFile в twitter-parser.service
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_ENV="$SCRIPT_DIR/.env"
 
@@ -96,8 +96,8 @@ echo "=== [5/5] Установка секретов и systemd-юнитов ==="
 install -m 600 -o root -g root "$LOCAL_ENV" "$ENV_FILE"
 echo "  Секреты установлены: $ENV_FILE (chmod 600, владелец root)"
 
-cp "$SCRIPT_DIR/nba-parser.service" /etc/systemd/system/
-cp "$SCRIPT_DIR/nba-parser.timer"   /etc/systemd/system/
+cp "$SCRIPT_DIR/twitter-parser.service" /etc/systemd/system/
+cp "$SCRIPT_DIR/twitter-parser.timer"   /etc/systemd/system/
 systemctl daemon-reload
 
 cat <<'DONE'

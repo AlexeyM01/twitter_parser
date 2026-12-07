@@ -37,7 +37,10 @@ TWITTER_HANDLES = [
     "NBAMemes",
     "statdefender",
     "BradeauxNBA",
-    "ClutchNumbers"
+    "ClutchNumbers",
+    "BiasedHouston",
+    "SleeperRockets",
+    "BrickCenter_",
 ]
 # Язык перевода текста твитов скрапером ("ru" — переводить, "" — оставить как есть)
 TRANSLATE_TO = "ru"

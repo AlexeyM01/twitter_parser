@@ -13,6 +13,7 @@ from apify_client import ApifyClient
 from config import (
     ACTOR_ID,
     APIFY_TOKEN,
+    ARTICLE_PREVIEW_LIMIT,
     BLOCK_PHRASES,
     CAPTION_LIMIT,
     CAPTION_SAFE,
@@ -331,6 +332,7 @@ def fetch_media_via_fxtwitter(tweet_id):
         print(f"  ❌ Ошибка fxtwitter API: {e}")
         return []
 
+
 # ============================================================
 # Опросы: в X твит может быть голосованием (карточка pollNchoice).
 # Опрос — это НЕ медиа и не текст: без отдельных функций он теряется,
@@ -454,6 +456,113 @@ def resolve_poll(item, tweet_id):
         return options
 
     return fetch_poll_via_syndication(tweet_id)
+
+
+# ============================================================
+# Лонгриды (X Article): твит-статья часто не имеет собственного текста —
+# только t.co ссылку, которую вырезает TCO_RE, поэтому в канал уходил пустой
+# пост. Заголовок, превью и обложка лежат в поле article тех же ответов API.
+# Лонгрид может идти и с текстом автора (комментарий), поэтому проверка
+# выполняется на каждом твите без медиа, а не только при пустом тексте.
+# ============================================================
+
+def _trim_preview(text, limit):
+    """Схлопывает пробелы и обрезает текст до лимита по границе слова (с '...')."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + "..."
+
+
+def _article_from_dict(data):
+    """
+    Извлекает (title, preview, cover_url) из dict статьи. Форма одинакова
+    у fxtwitter и syndication: {title, preview_text, cover_media}; поддержана
+    и упрощённая {title, preview}. Возвращает None, если заголовка нет.
+    """
+    if not isinstance(data, dict):
+        return None
+
+    title = data.get("title")
+    if not title:
+        return None
+
+    preview = data.get("preview_text") or data.get("preview") or ""
+
+    cover = None
+    cover_media = data.get("cover_media") or data.get("coverMedia") or {}
+    if isinstance(cover_media, dict):
+        info = cover_media.get("media_info") or cover_media.get("mediaInfo") or {}
+        if isinstance(info, dict):
+            cover = info.get("original_img_url") or info.get("originalImgUrl")
+        cover = cover or cover_media.get("original_img_url") or cover_media.get("url")
+    cover = cover or data.get("cover_url")
+    if cover and "t.co" in cover:
+        cover = None
+
+    return {"title": str(title), "preview": preview, "cover": cover}
+
+
+def extract_article_from_item(item):
+    """X Article из данных Apify, если актор передал item["article"]."""
+    return _article_from_dict(item.get("article"))
+
+
+def fetch_article_via_fxtwitter(tweet_id):
+    """
+    Лонгрид из публичного API fxtwitter: tweet.article =
+    {title, preview_text, cover_media}. Возвращает dict или None.
+    """
+    url = f"https://api.fxtwitter.com/status/{tweet_id}"
+    try:
+        resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
+        if resp.status_code != 200:
+            print(f"  ⚠️ fxtwitter (article) вернул {resp.status_code}")
+            return None
+
+        tweet = resp.json().get("tweet") or {}
+        return _article_from_dict(tweet.get("article"))
+    except Exception as e:  # noqa: BLE001
+        print(f"  ❌ Ошибка fxtwitter (article): {e}")
+        return None
+
+
+def fetch_article_via_syndication(tweet_id):
+    """
+    Лонгрид из syndication API: поле article той же формы
+    {title, preview_text, cover_media}. Возвращает dict или None.
+    """
+    url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    try:
+        resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
+        if resp.status_code != 200:
+            print(f"  ⚠️ Syndication (article) вернул {resp.status_code}")
+            return None
+
+        return _article_from_dict(resp.json().get("article"))
+    except Exception as e:  # noqa: BLE001
+        print(f"  ❌ Ошибка syndication (article): {e}")
+        return None
+
+
+def resolve_article(item, tweet_id):
+    """
+    Определяет, является ли твит лонгридом (X Article), и возвращает данные
+    статьи: {title, preview, cover}. Стратегия: 1) данные Apify;
+    2) fxtwitter; 3) syndication. Вызывается для каждого твита без медиа
+    и без опроса — лонгрид может сопровождаться собственным текстом автора,
+    поэтому проверка не привязана к пустому тексту после чистки t.co.
+    """
+    article = extract_article_from_item(item)
+    if article:
+        return article
+
+    article = fetch_article_via_fxtwitter(tweet_id)
+    if article:
+        return article
+
+    return fetch_article_via_syndication(tweet_id)
+
 
 def resolve_tco_url(short_url):
     """
@@ -627,6 +736,7 @@ def send_telegram_message(text, media_path=None, media_type="photo"):
         except Exception as e:  # noqa: BLE001
             print(f"  ❌ Ошибка отправки: {type(e).__name__}: {e}")
             return False
+
 
 def send_telegram_poll(question, options):
     """
@@ -838,6 +948,7 @@ def run_parser():
         "sent_single": 0,    # отправлено с одиночным медиа
         "sent_text": 0,      # отправлено только текстом
         "sent_poll": 0,      # твиты-опросы: нативный опрос + текст с вариантами
+        "sent_article": 0,   # лонгриды (X Article): обложка/текст с заголовком и превью
         "failed": 0,         # НЕ отправлены (повтор при следующем запуске)
         "errors": 0,         # упали с исключением при обработке
     }
@@ -861,8 +972,9 @@ def run_parser():
         f" | отфильтровано {stats['filtered']}"
         f" | реплаев пропущено {stats['replies']}"
         f" | ретвитов пропущено {stats['retweets']}"
-        f" | отправлено {stats['sent_album'] + stats['sent_single'] + stats['sent_text'] + stats['sent_poll']}"
-        f" (альбомов {stats['sent_album']}, с медиа {stats['sent_single']}, текстом {stats['sent_text']}, опросов {stats['sent_poll']})"        f" | ошибок отправки {stats['failed']}"
+        f" | отправлено {stats['sent_album'] + stats['sent_single'] + stats['sent_text'] + stats['sent_poll'] + stats['sent_article']}"
+        f" (альбомов {stats['sent_album']}, с медиа {stats['sent_single']}, текстом {stats['sent_text']}, опросов {stats['sent_poll']}, лонгридов {stats['sent_article']})"
+        f" | ошибок отправки {stats['failed']}"
         f" | исключений {stats['errors']}"
     )
 
@@ -982,6 +1094,8 @@ def process_tweet(item, sent_ids, stats=None):
         # медиа может оказаться опросом — тогда публикуем ДВА поста:
         #   1) настоящий голосовальный опрос Telegram (sendPoll);
         #   2) обычный пост с вариантами ответов — каждый на своей строке, без результатов.
+        # Если это не опрос — проверяем лонгрид (X Article): у него тоже нет
+        # mediaDetails, а заголовок/превью/обложка лежат в поле article.
         poll_options = resolve_poll(item, tweet_id)
 
         if poll_options and clean_text:
@@ -1009,9 +1123,50 @@ def process_tweet(item, sent_ids, stats=None):
                 sent_ok = send_telegram_message(poll_text_post)
                 sent_kind = "sent_text"
         else:
-            # Обычный текстовый твит без медиа
-            sent_ok = send_telegram_message(formatted_post)
-            sent_kind = "sent_text"
+            # Не опрос. Проверяем лонгрид (X Article) на КАЖДОМ твите без медиа:
+            # у лонгрида может быть и собственный текст автора (комментарий),
+            # поэтому проверка не привязана к пустому тексту после чистки t.co.
+            article = resolve_article(item, tweet_id)
+
+            if article:
+                print("📄 Это лонгрид (X Article) — публикуем с заголовком и превью под цитатой")
+
+                # Шапка: автор, затем текст твита (если он есть), затем заголовок статьи
+                head = f"🐦 <b>Новый пост от @{html.escape(author)}</b>\n\n"
+                if clean_text:
+                    head += f"{safe_text}\n\n"
+                head += f"📄 <b>{html.escape(article['title'])}</b>\n"
+
+                # Превью статьи — под разворачиваемой цитатой Telegram
+                # (<blockquote expandable>): текст скрыт и раскрывается по нажатию
+                preview = _trim_preview(article["preview"], ARTICLE_PREVIEW_LIMIT)
+                quote = f"<blockquote expandable>{html.escape(preview)}</blockquote>" if preview else ""
+                suffix = f"\n\n🔗 <a href='{tweet_url}'>Открыть оригинал в X</a>"
+                body = head + quote + suffix
+
+                # Если не влезло в лимит подписи (1024) — ужимаем превью: обрезать
+                # готовую HTML-строку нельзя (разрежет тег), поэтому укорачиваем
+                # исходный текст с запасом на расширение html-сущностей
+                while len(body) > CAPTION_SAFE and preview:
+                    over = len(body) - CAPTION_SAFE
+                    preview = _trim_preview(preview, max(len(preview) - over - 32, 0))
+                    quote = f"<blockquote expandable>{html.escape(preview)}</blockquote>" if preview else ""
+                    body = head + quote + suffix
+
+                # Обложка картинкой — только если пост влезает в лимит подписи;
+                # иначе текстом (лимит sendMessage — 4096), без риска для разметки
+                media_path = None
+                if article["cover"] and len(body) <= CAPTION_SAFE:
+                    print("  🖼️ Скачиваем обложку статьи...")
+                    media_path = download_media(article["cover"], "photo")
+
+                sent_ok = send_telegram_message(body, media_path, "photo" if media_path else None)
+                sent_kind = "sent_article"
+            else:
+                # Обычный текстовый твит без медиа
+                sent_ok = send_telegram_message(formatted_post)
+                sent_kind = "sent_text"
+
     if sent_ok:
         # ID сохраняем ТОЛЬКО после успешной отправки.
         # Если упало (сеть/прокси/Telegram) — не сохраняем, и следующий запуск

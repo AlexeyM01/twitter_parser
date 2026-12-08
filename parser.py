@@ -25,6 +25,9 @@ from config import (
     MEDIA_MIN_SIZE_PHOTO,
     MEDIA_MIN_SIZE_VIDEO,
     OVERLAP_MIN,
+    POLL_MAX_OPTIONS,
+    POLL_OPTION_LIMIT,
+    POLL_QUESTION_LIMIT,
     PROXY_URL,
     QUERY_TYPE,
     RESOLVE_TCO_TIMEOUT,
@@ -328,6 +331,129 @@ def fetch_media_via_fxtwitter(tweet_id):
         print(f"  ❌ Ошибка fxtwitter API: {e}")
         return []
 
+# ============================================================
+# Опросы: в X твит может быть голосованием (карточка pollNchoice).
+# Опрос — это НЕ медиа и не текст: без отдельных функций он теряется,
+# и в канал уходит пустой вопрос без вариантов ответов.
+# ============================================================
+
+def parse_card_binding_values(values):
+    """
+    Разбирает binding_values карточки опроса (syndication API и данные Apify):
+    choice1_label, choice2_label, ... — варианты голосования.
+    Возвращает список строк или None, если опроса нет.
+    """
+    if not isinstance(values, dict):
+        return None
+
+    options = []
+    for i in range(1, POLL_MAX_OPTIONS + 1):
+        label = values.get(f"choice{i}_label")
+        if not isinstance(label, dict):
+            break
+        text = label.get("string_value")
+        if not text:
+            break
+        options.append(str(text))
+
+    # Опрос — минимум два варианта
+    return options if len(options) >= 2 else None
+
+
+def extract_poll_from_item(item):
+    """
+    Опрос из данных Apify, если актор его передал. Поддерживаем две формы:
+      1) item["poll"] с choices/options [{label, ...}] или списком строк;
+      2) item["card"]["binding_values"] — как в syndication API.
+    Возвращает список вариантов или None.
+    """
+    poll = item.get("poll")
+    if isinstance(poll, dict):
+        choices = poll.get("choices") or poll.get("options") or []
+        options = []
+        for c in choices:
+            if isinstance(c, dict) and c.get("label"):
+                options.append(str(c["label"]))
+            elif isinstance(c, str) and c:
+                options.append(c)
+        if len(options) >= 2:
+            return options
+
+    card = item.get("card")
+    if isinstance(card, dict):
+        options = parse_card_binding_values(card.get("binding_values"))
+        if options:
+            return options
+
+    return None
+
+
+def fetch_poll_via_fxtwitter(tweet_id):
+    """
+    Опрос из публичного API fxtwitter (тот же эндпоинт, что в fetch_media_via_fxtwitter):
+    tweet.poll.choices = [{label, count, percentage}, ...].
+    Возвращает список вариантов или None.
+    """
+    url = f"https://api.fxtwitter.com/status/{tweet_id}"
+    try:
+        resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
+        if resp.status_code != 200:
+            print(f"  ⚠️ fxtwitter (poll) вернул {resp.status_code}")
+            return None
+
+        tweet = resp.json().get("tweet") or {}
+        choices = (tweet.get("poll") or {}).get("choices") or []
+        options = [
+            str(c["label"])
+            for c in choices
+            if isinstance(c, dict) and c.get("label")
+        ]
+        return options if len(options) >= 2 else None
+    except Exception as e:  # noqa: BLE001
+        print(f"  ❌ Ошибка fxtwitter (poll): {e}")
+        return None
+
+
+def fetch_poll_via_syndication(tweet_id):
+    """
+    Опрос из syndication API: варианты лежат в card.binding_values
+    (choice1_label, choice2_label, ...) — это то же поле card, которое
+    fetch_media_via_syndication сейчас читает и выбрасывает.
+    Возвращает список вариантов или None.
+    """
+    url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    try:
+        resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
+        if resp.status_code != 200:
+            print(f"  ⚠️ Syndication (poll) вернул {resp.status_code}")
+            return None
+
+        card = resp.json().get("card") or {}
+        options = parse_card_binding_values(card.get("binding_values"))
+        return options if options else None
+    except Exception as e:  # noqa: BLE001
+        print(f"  ❌ Ошибка syndication (poll): {e}")
+        return None
+
+
+def resolve_poll(item, tweet_id):
+    """
+    Определяет, является ли твит опросом, и возвращает список вариантов.
+    Вызывается ТОЛЬКО для твитов без медиа: в X опрос нельзя приложить
+    к фото/видео, поэтому у твита с медиа опроса быть не может —
+    лишние запросы к API не делаем.
+    Стратегия: 1) данные Apify; 2) fxtwitter; 3) syndication card.
+    Возвращает список строк-вариантов или None.
+    """
+    options = extract_poll_from_item(item)
+    if options:
+        return options
+
+    options = fetch_poll_via_fxtwitter(tweet_id)
+    if options:
+        return options
+
+    return fetch_poll_via_syndication(tweet_id)
 
 def resolve_tco_url(short_url):
     """
@@ -501,6 +627,41 @@ def send_telegram_message(text, media_path=None, media_type="photo"):
         except Exception as e:  # noqa: BLE001
             print(f"  ❌ Ошибка отправки: {type(e).__name__}: {e}")
             return False
+
+def send_telegram_poll(question, options):
+    """
+    Отправляет НАСТОЯЩИЙ голосовальный пост в Telegram (метод sendPoll).
+    Twitter-опрос анонимный и с одним выбором — так же и здесь:
+    is_anonymous=True, type="regular".
+    Вопрос и варианты — обычный текст (без parse_mode), html-экранировать не нужно.
+    Возвращает True при успехе, False при ошибке.
+    """
+    # Лимиты Telegram: вопрос до 300 символов, вариант до 100, максимум 10 вариантов
+    safe_question = question[:POLL_QUESTION_LIMIT]
+    safe_options = [opt[:POLL_OPTION_LIMIT] for opt in options][:POLL_MAX_OPTIONS]
+
+    payload = {
+        "chat_id": TG_CHAT_ID,
+        "question": safe_question,
+        "options": safe_options,
+        "is_anonymous": True,
+        "type": "regular",
+    }
+    try:
+        resp = request_with_retry(
+            "POST",
+            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPoll",
+            json=payload,
+            timeout=TG_TEXT_TIMEOUT,
+        )
+        if not resp.ok:
+            print(f"  ❌ Telegram sendPoll: {resp.status_code} — {resp.text[:300]}")
+            return False
+        print("  ✅ Опрос отправлен")
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"  ❌ Ошибка отправки опроса: {type(e).__name__}: {e}")
+        return False
 
 
 def resolve_all_media(item, tweet_id):
@@ -676,6 +837,7 @@ def run_parser():
         "sent_album": 0,     # отправлено альбомом (2+ медиа)
         "sent_single": 0,    # отправлено с одиночным медиа
         "sent_text": 0,      # отправлено только текстом
+        "sent_poll": 0,      # твиты-опросы: нативный опрос + текст с вариантами
         "failed": 0,         # НЕ отправлены (повтор при следующем запуске)
         "errors": 0,         # упали с исключением при обработке
     }
@@ -699,9 +861,8 @@ def run_parser():
         f" | отфильтровано {stats['filtered']}"
         f" | реплаев пропущено {stats['replies']}"
         f" | ретвитов пропущено {stats['retweets']}"
-        f" | отправлено {stats['sent_album'] + stats['sent_single'] + stats['sent_text']}"
-        f" (альбомов {stats['sent_album']}, с медиа {stats['sent_single']}, текстом {stats['sent_text']})"
-        f" | ошибок отправки {stats['failed']}"
+        f" | отправлено {stats['sent_album'] + stats['sent_single'] + stats['sent_text'] + stats['sent_poll']}"
+        f" (альбомов {stats['sent_album']}, с медиа {stats['sent_single']}, текстом {stats['sent_text']}, опросов {stats['sent_poll']})"        f" | ошибок отправки {stats['failed']}"
         f" | исключений {stats['errors']}"
     )
 
@@ -810,13 +971,47 @@ def process_tweet(item, sent_ids, stats=None):
         # Несколько медиа — одним альбомом
         sent_ok = send_media_group(formatted_post, media_files)
         sent_kind = "sent_album"
-    else:
-        # Одиночное медиа (или его отсутствие) — как раньше
-        media_path = media_files[0][0] if media_files else None
-        media_type = media_files[0][1] if media_files else "photo"
+    elif media_files:
+        # Одиночное медиа — как раньше
+        media_path = media_files[0][0]
+        media_type = media_files[0][1]
         sent_ok = send_telegram_message(formatted_post, media_path, media_type)
-        sent_kind = "sent_single" if media_path else "sent_text"
+        sent_kind = "sent_single"
+    else:
+        # Без медиа. В X опрос нельзя приложить к фото/видео, поэтому твит без
+        # медиа может оказаться опросом — тогда публикуем ДВА поста:
+        #   1) настоящий голосовальный опрос Telegram (sendPoll);
+        #   2) обычный пост с вариантами ответов — каждый на своей строке, без результатов.
+        poll_options = resolve_poll(item, tweet_id)
 
+        if poll_options and clean_text:
+            print(f"📊 Это опрос, {len(poll_options)} вариантов — публикуем двумя постами")
+
+            options_html = "\n".join(
+                f"{n}. {html.escape(opt)}" for n, opt in enumerate(poll_options, 1)
+            )
+            poll_text_post = (
+                f"🐦 <b>Новый пост от @{html.escape(author)}</b>\n\n"
+                f"{safe_text}\n\n"
+                f"📊 <b>Варианты ответов:</b>\n{options_html}\n\n"
+                f"🔗 <a href='{tweet_url}'>Открыть оригинал в X</a>"
+            )
+
+            if send_telegram_poll(clean_text, poll_options):
+                # Опрос ушёл — вторым постом дублируем варианты текстом, без результатов
+                sent_ok = send_telegram_message(poll_text_post)
+                sent_kind = "sent_poll"
+            else:
+                # sendPoll не прошёл даже после ретраев — fallback на один обычный
+                # пост с вариантами (как раньше публиковался текст твита), чтобы
+                # опрос не потерялся совсем. Считаем как обычный текстовый пост.
+                print("  ⚠️ sendPoll не удался — публикую одним текстовым постом с вариантами")
+                sent_ok = send_telegram_message(poll_text_post)
+                sent_kind = "sent_text"
+        else:
+            # Обычный текстовый твит без медиа
+            sent_ok = send_telegram_message(formatted_post)
+            sent_kind = "sent_text"
     if sent_ok:
         # ID сохраняем ТОЛЬКО после успешной отправки.
         # Если упало (сеть/прокси/Telegram) — не сохраняем, и следующий запуск

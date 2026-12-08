@@ -17,6 +17,7 @@ from config import (
     BLOCK_PHRASES,
     CAPTION_LIMIT,
     CAPTION_SAFE,
+    CARD_DESCRIPTION_LIMIT,
     DOWNLOAD_TIMEOUT,
     FIRST_RUN_WINDOW_MIN,
     MAX_ITEMS,
@@ -564,6 +565,147 @@ def resolve_article(item, tweet_id):
     return fetch_article_via_syndication(tweet_id)
 
 
+# ============================================================
+# Твиты-ссылки: твит со ссылкой на внешний сайт X рисует карточкой
+# (summary / summary_large_image) с заголовком, описанием и картинкой
+# статьи. Карта читалась только на предмет опроса, а TCO_RE вырезал
+# единственную ссылку из текста — в канал уходил голый текст без
+# заголовка статьи, картинки и рабочего адреса.
+# ============================================================
+
+def _card_from_binding_values(card):
+    """
+    Карточка ссылки из card.binding_values (форма syndication API и Apify):
+    title/description/domain — string_value, картинка — *_original.image_value.
+    Возвращает {title, description, domain, url, image} или None, если
+    заголовка нет (у опроса тоже есть card, но без title — не перепутаем).
+    url здесь — короткий card_url (t.co); в реальный адрес его разворачивает
+    fetch_card_via_syndication.
+    """
+    if not isinstance(card, dict):
+        return None
+    values = card.get("binding_values")
+    if not isinstance(values, dict):
+        return None
+
+    def _str(key):
+        v = values.get(key)
+        return v.get("string_value") if isinstance(v, dict) else None
+
+    title = _str("title")
+    if not title:
+        return None
+
+    image = None
+    for key in ("photo_image_full_size_original", "summary_photo_image_original",
+                "thumbnail_image_original"):
+        v = values.get(key)
+        if isinstance(v, dict):
+            image = (v.get("image_value") or {}).get("url")
+            if image:
+                break
+
+    return {
+        "title": str(title),
+        "description": _str("description") or "",
+        "domain": _str("domain") or _str("vanity_url") or "",
+        "url": _str("card_url") or "",
+        "image": image,
+    }
+
+
+def extract_card_from_item(item):
+    """Карточка ссылки из данных Apify, если актор передал item["card"]."""
+    return _card_from_binding_values(item.get("card"))
+
+
+def fetch_card_via_fxtwitter(tweet_id):
+    """
+    Карточка из fxtwitter: tweet.card =
+    {url, title, description, domain, image: {url}}. Возвращает dict или None.
+    """
+    url = f"https://api.fxtwitter.com/status/{tweet_id}"
+    try:
+        resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
+        if resp.status_code != 200:
+            print(f"  ⚠️ fxtwitter (card) вернул {resp.status_code}")
+            return None
+
+        card = (resp.json().get("tweet") or {}).get("card")
+        if not isinstance(card, dict) or not card.get("title") or not card.get("url"):
+            return None
+
+        image = card.get("image")
+        image = image.get("url") if isinstance(image, dict) else None
+
+        return {
+            "title": str(card["title"]),
+            "description": card.get("description") or "",
+            "domain": card.get("domain") or "",
+            "url": str(card["url"]),
+            "image": image if image and "t.co" not in image else None,
+        }
+    except Exception as e:  # noqa: BLE001
+        print(f"  ❌ Ошибка fxtwitter (card): {e}")
+        return None
+
+
+def fetch_card_via_syndication(tweet_id):
+    """
+    Карточка из syndication API: card.binding_values + entities.urls
+    (expanded_url — реальный адрес статьи за t.co). Возвращает dict или None.
+    """
+    url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    try:
+        resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
+        if resp.status_code != 200:
+            print(f"  ⚠️ Syndication (card) вернул {resp.status_code}")
+            return None
+
+        data = resp.json()
+        card = _card_from_binding_values(data.get("card"))
+        if not card:
+            return None
+
+        # Разворачиваем короткий card_url в реальный адрес статьи:
+        # 1) entities.urls -> expanded_url; 2) редирект t.co; 3) сам card_url
+        real_url = card["url"]
+        if real_url and "t.co" in real_url:
+            expanded = None
+            for u in (data.get("entities") or {}).get("urls") or []:
+                if u.get("url") == real_url and u.get("expanded_url"):
+                    expanded = u["expanded_url"]
+                    break
+            real_url = expanded or resolve_tco_url(real_url) or real_url
+
+        if not real_url:
+            return None
+        card["url"] = real_url
+        return card
+    except Exception as e:  # noqa: BLE001
+        print(f"  ❌ Ошибка syndication (card): {e}")
+        return None
+
+
+def resolve_card(item, tweet_id):
+    """
+    Определяет карточку внешней ссылки у твита и возвращает данные:
+    {title, description, domain, url, image}. Стратегия: 1) данные Apify;
+    2) fxtwitter; 3) syndication. Вызывается для твитов без медиа, опроса
+    и лонгрида, у которых в тексте была ссылка: у твита без ссылки карточки
+    не бывает, поэтому сетевые проверки на обычных текстах не тратятся.
+    """
+    card = extract_card_from_item(item)
+    if card:
+        return card
+
+    card = fetch_card_via_fxtwitter(tweet_id)
+    if card:
+        return card
+
+    return fetch_card_via_syndication(tweet_id)
+
+
 def resolve_tco_url(short_url):
     """
     Преобразует короткую ссылку t.co в реальный URL.
@@ -949,6 +1091,7 @@ def run_parser():
         "sent_text": 0,      # отправлено только текстом
         "sent_poll": 0,      # твиты-опросы: нативный опрос + текст с вариантами
         "sent_article": 0,   # лонгриды (X Article): обложка/текст с заголовком и превью
+        "sent_link": 0,      # твиты-ссылки: карточка внешней статьи (заголовок+описание)
         "failed": 0,         # НЕ отправлены (повтор при следующем запуске)
         "errors": 0,         # упали с исключением при обработке
     }
@@ -972,8 +1115,8 @@ def run_parser():
         f" | отфильтровано {stats['filtered']}"
         f" | реплаев пропущено {stats['replies']}"
         f" | ретвитов пропущено {stats['retweets']}"
-        f" | отправлено {stats['sent_album'] + stats['sent_single'] + stats['sent_text'] + stats['sent_poll'] + stats['sent_article']}"
-        f" (альбомов {stats['sent_album']}, с медиа {stats['sent_single']}, текстом {stats['sent_text']}, опросов {stats['sent_poll']}, лонгридов {stats['sent_article']})"
+        f" | отправлено {stats['sent_album'] + stats['sent_single'] + stats['sent_text'] + stats['sent_poll'] + stats['sent_article'] + stats['sent_link']}"
+        f" (альбомов {stats['sent_album']}, с медиа {stats['sent_single']}, текстом {stats['sent_text']}, опросов {stats['sent_poll']}, лонгридов {stats['sent_article']}, ссылок {stats['sent_link']})"
         f" | ошибок отправки {stats['failed']}"
         f" | исключений {stats['errors']}"
     )
@@ -1096,6 +1239,8 @@ def process_tweet(item, sent_ids, stats=None):
         #   2) обычный пост с вариантами ответов — каждый на своей строке, без результатов.
         # Если это не опрос — проверяем лонгрид (X Article): у него тоже нет
         # mediaDetails, а заголовок/превью/обложка лежат в поле article.
+        # Если и не лонгрид, но в тексте была ссылка — в X она рисуется карточкой
+        # внешнего сайта: проверяем карточку, чтобы не потерять статью.
         poll_options = resolve_poll(item, tweet_id)
 
         if poll_options and clean_text:
@@ -1162,15 +1307,61 @@ def process_tweet(item, sent_ids, stats=None):
 
                 sent_ok = send_telegram_message(body, media_path, "photo" if media_path else None)
                 sent_kind = "sent_article"
+            elif re.search(r"https?://\S+", raw_text):
+                # Не лонгрид, но в тексте была ссылка: в X она рисуется карточкой
+                # внешнего сайта (summary/summary_large_image) — заголовок, описание
+                # и картинка статьи, а TCO_RE вырезал сам адрес. Публикуем карточку:
+                # текст автора, заголовок, описание под цитатой, прямая ссылка.
+                card = resolve_card(item, tweet_id)
+
+                if card:
+                    print(f"📰 Это твит-ссылка ({card['domain'] or 'карточка'}) — публикуем с заголовком и описанием под цитатой")
+
+                    # Шапка: автор, затем текст твита (если он есть), затем заголовок статьи
+                    head = f"🐦 <b>Новый пост от @{html.escape(author)}</b>\n\n"
+                    if clean_text:
+                        head += f"{safe_text}\n\n"
+                    head += f"📰 <b>{html.escape(card['title'])}</b>\n"
+
+                    # Описание карточки — под разворачиваемой цитатой Telegram
+                    description = _trim_preview(card["description"], CARD_DESCRIPTION_LIMIT)
+                    quote = f"<blockquote expandable>{html.escape(description)}</blockquote>" if description else ""
+                    domain = card["domain"] or "открыть статью"
+                    suffix = (
+                        f"\n\n🔗 <a href='{card['url']}'>{html.escape(domain)}</a>"
+                        f"\n🔗 <a href='{tweet_url}'>Открыть оригинал в X</a>"
+                    )
+                    body = head + quote + suffix
+
+                    # Если не влезло в лимит подписи (1024) — ужимаем описание:
+                    # готовую HTML-строку резать нельзя, укорачиваем исходный текст
+                    while len(body) > CAPTION_SAFE and description:
+                        over = len(body) - CAPTION_SAFE
+                        description = _trim_preview(description, max(len(description) - over - 32, 0))
+                        quote = f"<blockquote expandable>{html.escape(description)}</blockquote>" if description else ""
+                        body = head + quote + suffix
+
+                    # Картинка карточки — только если пост влезает в лимит подписи
+                    media_path = None
+                    if card["image"] and len(body) <= CAPTION_SAFE:
+                        print("  🖼️ Скачиваем картинку карточки...")
+                        media_path = download_media(card["image"], "photo")
+
+                    sent_ok = send_telegram_message(body, media_path, "photo" if media_path else None)
+                    sent_kind = "sent_link"
+                else:
+                    # Ссылка была, но карточки нет (или API не отдали) — обычный текст
+                    sent_ok = send_telegram_message(formatted_post)
+                    sent_kind = "sent_text"
             else:
-                # Обычный текстовый твит без медиа
+                # Обычный текстовый твит без медиа (ссылок в тексте не было)
                 sent_ok = send_telegram_message(formatted_post)
                 sent_kind = "sent_text"
 
     if sent_ok:
         # ID сохраняем ТОЛЬКО после успешной отправки.
         # Если упало (сеть/прокси/Telegram) — не сохраняем, и следующий запуск
-        # (окно перекрывается на OVERLAP_MIN) повторит попытку.
+        # (окно перекрытия OVERLAP_MIN) повторит попытку.
         save_sent_id(tweet_id)
         _inc(stats, sent_kind)
         print(f"✅ Обработан твит {tweet_id}\n")

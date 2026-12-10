@@ -46,6 +46,8 @@ from config import (
     TG_MEDIA_GROUP_LIMIT,
     TG_MEDIA_TIMEOUT,
     TG_TEXT_TIMEOUT,
+    TRANSLATE_SHOW_ORIGINAL,
+    TRANSLATE_TIMEOUT,
     TRANSLATE_TO,
     TWITTER_HANDLES,
 )
@@ -55,11 +57,13 @@ UTC = timezone.utc  # noqa: UP017
 
 # Глобальная сессия для сохранения cookies и заголовков между запросами
 SESSION = requests.Session()
-SESSION.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "image/*,video/*,*/*",
-    "Referer": "https://x.com/",
-})
+SESSION.headers.update(
+    {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "image/*,video/*,*/*",
+        "Referer": "https://x.com/",
+    }
+)
 
 # --- Управление прокси ---
 if PROXY_URL:
@@ -73,7 +77,9 @@ else:
     print("🌐 Работаем без прокси (системные прокси-настройки игнорируются)")
 
 
-def request_with_retry(method, url, retries=MAX_RETRIES, delay=RETRY_DELAY_SEC, **kwargs):
+def request_with_retry(
+    method, url, retries=MAX_RETRIES, delay=RETRY_DELAY_SEC, **kwargs
+):
     """Обёртка с ретраями поверх сессии. Возвращает response или выбрасывает исключение."""
     last_exc = None
     for attempt in range(1, retries + 1):
@@ -82,11 +88,16 @@ def request_with_retry(method, url, retries=MAX_RETRIES, delay=RETRY_DELAY_SEC, 
             return resp
         except requests.exceptions.RequestException as e:
             last_exc = e
-            kind = "ProxyError — проверь прокси/VPN" if isinstance(e, requests.exceptions.ProxyError) else type(e).__name__
+            kind = (
+                "ProxyError — проверь прокси/VPN"
+                if isinstance(e, requests.exceptions.ProxyError)
+                else type(e).__name__
+            )
             print(f"  ⚠ Попытка {attempt}/{retries} не удалась ({kind})")
             if attempt < retries:
                 time.sleep(delay)
     raise last_exc
+
 
 # Маппинг MIME-типов в расширения файлов
 MIME_TO_EXT = {
@@ -160,7 +171,9 @@ def compute_since_time():
         floor = now - timedelta(minutes=MAX_LOOKBACK_MIN)
         since = max(since, floor)
 
-    print(f"⏱ Окно выборки: с {since.strftime('%Y-%m-%dT%H:%M:%SZ')} (текущее UTC: {now.strftime('%H:%M:%S')})")
+    print(
+        f"⏱ Окно выборки: с {since.strftime('%Y-%m-%dT%H:%M:%SZ')} (текущее UTC: {now.strftime('%H:%M:%S')})"
+    )
     return since.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -182,7 +195,8 @@ def pick_video_variants(variants):
     if not variants:
         return []
     mp4s = [
-        v for v in variants
+        v
+        for v in variants
         if isinstance(v, dict)
         and "video/mp4" in (v.get("content_type") or v.get("contentType") or "")
         and v.get("url")
@@ -227,15 +241,15 @@ def _extract_media_entry(m):
             candidates = [single] if single and "t.co" not in single else []
         thumb = m.get("media_url_https") or m.get("media_url")
         if candidates:
-            return candidates, "video", (thumb if thumb and "t.co" not in thumb else None)
+            return (
+                candidates,
+                "video",
+                (thumb if thumb and "t.co" not in thumb else None),
+            )
         return None, None, None
 
     # Прямые URL картинки (pbs.twimg.com) — t.co не годится
-    photo_url = (
-        m.get("media_url_https")
-        or m.get("media_url")
-        or m.get("photo_url")
-    )
+    photo_url = m.get("media_url_https") or m.get("media_url") or m.get("photo_url")
     if photo_url and "t.co" not in photo_url:
         return [photo_url], "photo", photo_url
 
@@ -265,8 +279,7 @@ def get_thumbnail(item):
     syndication не дали ни mp4, ни фото. Отправим её как фото, а не текстом."""
     media_list = item.get("media") or item.get("mediaDetails") or []
     if media_list and isinstance(media_list[0], dict):
-        url = (media_list[0].get("media_url_https")
-               or media_list[0].get("media_url"))
+        url = media_list[0].get("media_url_https") or media_list[0].get("media_url")
         if url and "t.co" not in url:
             return url
     return None
@@ -277,7 +290,9 @@ def fetch_media_via_syndication(tweet_id):
     Резервный способ: публичный syndication API X.
     Возвращает список (url, type) для ВСЕХ медиа твита (может быть пустым).
     """
-    url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    url = (
+        f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    )
     try:
         resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
         if resp.status_code != 200:
@@ -319,15 +334,17 @@ def fetch_media_via_fxtwitter(tweet_id):
         media = tweet.get("media") or {}
 
         result = []
-        for m in (media.get("photos") or []):
+        for m in media.get("photos") or []:
             u = m.get("url")
             if u and "t.co" not in u:
                 result.append(([u], "photo", u))
-        for m in (media.get("videos") or []):
+        for m in media.get("videos") or []:
             u = m.get("url")
             if u and "t.co" not in u:
                 thumb = m.get("thumbnail_url") or m.get("thumbnail")
-                result.append(([u], "video", thumb if thumb and "t.co" not in thumb else None))
+                result.append(
+                    ([u], "video", thumb if thumb and "t.co" not in thumb else None)
+                )
         return result
     except Exception as e:  # noqa: BLE001
         print(f"  ❌ Ошибка fxtwitter API: {e}")
@@ -339,6 +356,7 @@ def fetch_media_via_fxtwitter(tweet_id):
 # Опрос — это НЕ медиа и не текст: без отдельных функций он теряется,
 # и в канал уходит пустой вопрос без вариантов ответов.
 # ============================================================
+
 
 def parse_card_binding_values(values):
     """
@@ -407,9 +425,7 @@ def fetch_poll_via_fxtwitter(tweet_id):
         tweet = resp.json().get("tweet") or {}
         choices = (tweet.get("poll") or {}).get("choices") or []
         options = [
-            str(c["label"])
-            for c in choices
-            if isinstance(c, dict) and c.get("label")
+            str(c["label"]) for c in choices if isinstance(c, dict) and c.get("label")
         ]
         return options if len(options) >= 2 else None
     except Exception as e:  # noqa: BLE001
@@ -424,7 +440,9 @@ def fetch_poll_via_syndication(tweet_id):
     fetch_media_via_syndication сейчас читает и выбрасывает.
     Возвращает список вариантов или None.
     """
-    url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    url = (
+        f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    )
     try:
         resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
         if resp.status_code != 200:
@@ -466,6 +484,7 @@ def resolve_poll(item, tweet_id):
 # Лонгрид может идти и с текстом автора (комментарий), поэтому проверка
 # выполняется на каждом твите без медиа, а не только при пустом тексте.
 # ============================================================
+
 
 def _trim_preview(text, limit):
     """Схлопывает пробелы и обрезает текст до лимита по границе слова (с '...')."""
@@ -533,7 +552,9 @@ def fetch_article_via_syndication(tweet_id):
     Лонгрид из syndication API: поле article той же формы
     {title, preview_text, cover_media}. Возвращает dict или None.
     """
-    url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    url = (
+        f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    )
     try:
         resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
         if resp.status_code != 200:
@@ -573,6 +594,7 @@ def resolve_article(item, tweet_id):
 # заголовка статьи, картинки и рабочего адреса.
 # ============================================================
 
+
 def _card_from_binding_values(card):
     """
     Карточка ссылки из card.binding_values (форма syndication API и Apify):
@@ -597,8 +619,11 @@ def _card_from_binding_values(card):
         return None
 
     image = None
-    for key in ("photo_image_full_size_original", "summary_photo_image_original",
-                "thumbnail_image_original"):
+    for key in (
+        "photo_image_full_size_original",
+        "summary_photo_image_original",
+        "thumbnail_image_original",
+    ):
         v = values.get(key)
         if isinstance(v, dict):
             image = (v.get("image_value") or {}).get("url")
@@ -655,7 +680,9 @@ def fetch_card_via_syndication(tweet_id):
     Карточка из syndication API: card.binding_values + entities.urls
     (expanded_url — реальный адрес статьи за t.co). Возвращает dict или None.
     """
-    url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    url = (
+        f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=x&lang=ru"
+    )
     try:
         resp = request_with_retry("GET", url, timeout=SYNDICATION_TIMEOUT)
         if resp.status_code != 200:
@@ -713,7 +740,13 @@ def resolve_tco_url(short_url):
     поэтому используем GET со stream=True.
     """
     try:
-        resp = request_with_retry("GET", short_url, stream=True, allow_redirects=True, timeout=RESOLVE_TCO_TIMEOUT)
+        resp = request_with_retry(
+            "GET",
+            short_url,
+            stream=True,
+            allow_redirects=True,
+            timeout=RESOLVE_TCO_TIMEOUT,
+        )
         real_url = str(resp.url)
         resp.close()  # не скачиваем тело ответа
 
@@ -743,12 +776,18 @@ def download_media(url, media_type_hint):
             return None
 
     # 2. Запрашиваем фото в максимальном качестве
-    if "pbs.twimg.com/media/" in real_url and "name=" not in real_url and "?" not in real_url:
+    if (
+        "pbs.twimg.com/media/" in real_url
+        and "name=" not in real_url
+        and "?" not in real_url
+    ):
         real_url = real_url + "?name=large"
 
     try:
         print("  📥 Загрузка файла...")
-        response = request_with_retry("GET", real_url, timeout=DOWNLOAD_TIMEOUT, stream=True)
+        response = request_with_retry(
+            "GET", real_url, timeout=DOWNLOAD_TIMEOUT, stream=True
+        )
         response.raise_for_status()
 
         content_type = response.headers.get("Content-Type", "")
@@ -788,7 +827,9 @@ def download_media(url, media_type_hint):
             ext = ".mp4" if media_type_hint == "video" else ".jpg"
 
         # Проверка минимального размера
-        min_size = MEDIA_MIN_SIZE_PHOTO if media_type_hint == "photo" else MEDIA_MIN_SIZE_VIDEO
+        min_size = (
+            MEDIA_MIN_SIZE_PHOTO if media_type_hint == "photo" else MEDIA_MIN_SIZE_VIDEO
+        )
         if size < min_size:
             print(f"  ❌ Файл слишком мал ({size} байт), возможно поврежден")
             return None
@@ -841,7 +882,9 @@ def send_telegram_message(text, media_path=None, media_type="photo"):
                     "caption": caption,
                     "parse_mode": "HTML",
                 }
-                resp = request_with_retry("POST", endpoint, data=data, files=files, timeout=TG_MEDIA_TIMEOUT)
+                resp = request_with_retry(
+                    "POST", endpoint, data=data, files=files, timeout=TG_MEDIA_TIMEOUT
+                )
 
             if resp.ok:
                 print("  ✅ Медиа успешно отправлено!")
@@ -869,7 +912,9 @@ def send_telegram_message(text, media_path=None, media_type="photo"):
             "disable_web_page_preview": False,
         }
         try:
-            resp = request_with_retry("POST", f"{base_url}/sendMessage", data=payload, timeout=TG_TEXT_TIMEOUT)
+            resp = request_with_retry(
+                "POST", f"{base_url}/sendMessage", data=payload, timeout=TG_TEXT_TIMEOUT
+            )
             if not resp.ok:
                 print(f"  ❌ Telegram API: {resp.status_code} — {resp.text[:300]}")
                 return False
@@ -974,7 +1019,9 @@ def download_media_list(media_entries):
 
         # Ни один вариант не влез в лимит — отправляем превью-кадр как фото
         if thumb and thumb not in candidates:
-            print("  🖼️ Ни один вариант видео не влез в лимит — отправляем превью-кадр как фото")
+            print(
+                "  🖼️ Ни один вариант видео не влез в лимит — отправляем превью-кадр как фото"
+            )
             thumb_path = download_media(thumb, "photo")
             if thumb_path:
                 downloaded.append((thumb_path, "photo"))
@@ -1029,7 +1076,9 @@ def send_media_group(caption, media_files):
                 except OSError:
                     pass
             return True
-        print(f"  ❌ Telegram API ошибка (sendMediaGroup): {resp.status_code} — {resp.text[:300]}")
+        print(
+            f"  ❌ Telegram API ошибка (sendMediaGroup): {resp.status_code} — {resp.text[:300]}"
+        )
     except Exception as e:  # noqa: BLE001
         print(f"  ❌ Ошибка отправки альбома: {type(e).__name__}: {e}")
     finally:
@@ -1080,20 +1129,20 @@ def run_parser():
 
     # Счётчики запуска — попадут в итоговую строку лога
     stats = {
-        "total": 0,          # всего элементов из выборки
-        "duplicates": 0,     # пропущены как уже отправленные
-        "new_tweets": 0,     # новых (не в sent_ids)
-        "filtered": 0,       # отфильтрованы по стоп-фразам
-        "replies": 0,        # пропущены как ответы (реплаи)
-        "retweets": 0,       # пропущены как репосты (ретвиты)
-        "sent_album": 0,     # отправлено альбомом (2+ медиа)
-        "sent_single": 0,    # отправлено с одиночным медиа
-        "sent_text": 0,      # отправлено только текстом
-        "sent_poll": 0,      # твиты-опросы: нативный опрос + текст с вариантами
-        "sent_article": 0,   # лонгриды (X Article): обложка/текст с заголовком и превью
-        "sent_link": 0,      # твиты-ссылки: карточка внешней статьи (заголовок+описание)
-        "failed": 0,         # НЕ отправлены (повтор при следующем запуске)
-        "errors": 0,         # упали с исключением при обработке
+        "total": 0,  # всего элементов из выборки
+        "duplicates": 0,  # пропущены как уже отправленные
+        "new_tweets": 0,  # новых (не в sent_ids)
+        "filtered": 0,  # отфильтрованы по стоп-фразам
+        "replies": 0,  # пропущены как ответы (реплаи)
+        "retweets": 0,  # пропущены как репосты (ретвиты)
+        "sent_album": 0,  # отправлено альбомом (2+ медиа)
+        "sent_single": 0,  # отправлено с одиночным медиа
+        "sent_text": 0,  # отправлено только текстом
+        "sent_poll": 0,  # твиты-опросы: нативный опрос + текст с вариантами
+        "sent_article": 0,  # лонгриды (X Article): обложка/текст с заголовком и превью
+        "sent_link": 0,  # твиты-ссылки: карточка внешней статьи (заголовок+описание)
+        "failed": 0,  # НЕ отправлены (повтор при следующем запуске)
+        "errors": 0,  # упали с исключением при обработке
     }
 
     for item in reversed(dataset_items):
@@ -1103,7 +1152,9 @@ def run_parser():
         except Exception as e:  # noqa: BLE001
             # Один проблемный твит не должен останавливать весь запуск
             stats["errors"] += 1
-            print(f"❌ Ошибка обработки твита {item.get('id')}: {type(e).__name__}: {e}\n")
+            print(
+                f"❌ Ошибка обработки твита {item.get('id')}: {type(e).__name__}: {e}\n"
+            )
             continue
 
     # Итоговая сводка запуска — всегда печатается последней, легко ищется по "📊"
@@ -1137,8 +1188,13 @@ def is_reply(item, text):
     2. Резервный признак: реплай на X почти всегда начинается с @упоминания
        (как у @ClutchNumbers: "@hoopswithavery You don't understand...").
     """
-    for field in ("isReply", "inReplyToId", "inReplyToStatusId",
-                  "inReplyToUsername", "inReplyToUserId"):
+    for field in (
+        "isReply",
+        "inReplyToId",
+        "inReplyToStatusId",
+        "inReplyToUsername",
+        "inReplyToUserId",
+    ):
         if item.get(field):
             return True
     first = (text or "").lstrip()
@@ -1154,16 +1210,111 @@ def is_retweet(item, text):
     2. Классический маркер: текст начинается с "RT @user:" — как у
        @HaterReport: "RT @currypistonn: LSU lost 5 games...".
     """
-    for field in ("isRetweet", "retweetedStatusId", "retweeted_status_id",
-                  "isNativeRetweet"):
+    for field in (
+        "isRetweet",
+        "retweetedStatusId",
+        "retweeted_status_id",
+        "isNativeRetweet",
+    ):
         if item.get(field):
             return True
     first = (text or "").lstrip()
     return first.startswith("RT @")
 
 
+# ============================================================
+# Перевод постов на язык TRANSLATE_TO (по умолчанию "ru").
+#
+# Актору в run_input передаётся translateTo, но он его игнорирует: перевод
+# у этого актора — отдельный mode="translation", который возвращает ТОЛЬКО
+# строки-переводы (resultType: translation) без медиа, опросов, статей и
+# карточек. Поэтому перевод выполняется самим парсером бесплатным
+# эндпоинтом Google Translate (client=gtx — без ключа и регистрации).
+# Любая ошибка переводчика не должна терять пост: публикуется оригинал.
+# ============================================================
+
+_TRANSLATE_CACHE = {}  # (target, исходный текст) -> перевод
+_TRANSLATE_FAILS = 0  # подряд идущие сбои перевода (для предохранителя)
+
+
+def translate_text(text, target=TRANSLATE_TO):
+    """
+    Переводит текст на target и возвращает переведённый текст. При пустом
+    вводе, отключённом переводе или ЛЮБОЙ ошибке возвращает исходный текст.
+
+    - язык определяется автоматически: текст уже на target — возвращается
+      как есть (в канале не появится «перевод перевода»);
+    - текст до 1500 символов идёт в GET, длиннее — в POST (лимит длины URL);
+    - результаты кэшируются в памяти: варианты опросов и заголовки статей
+      и карточек запрашиваются повторно, повторы не тратят лимиты;
+    - после 5 сбоев подряд перевод отключается до конца запуска:
+      недоступный эндпоинт не должен растягивать 10-минутный цикл на часы.
+    """
+    global _TRANSLATE_FAILS
+
+    src = (text or "").strip()
+    if not src or not target:
+        return text or ""
+
+    cache_key = (target, src)
+    if cache_key in _TRANSLATE_CACHE:
+        return _TRANSLATE_CACHE[cache_key]
+
+    if _TRANSLATE_FAILS >= 5:
+        return src
+
+    translated, detected = "", ""
+    try:
+        params = {"client": "gtx", "sl": "auto", "tl": target, "dt": "t"}
+        if len(src) <= 1500:
+            resp = request_with_retry(
+                "GET",
+                "https://translate.googleapis.com/translate_a/single",
+                params={**params, "q": src},
+                timeout=TRANSLATE_TIMEOUT,
+                retries=1,
+            )
+        else:
+            resp = request_with_retry(
+                "POST",
+                "https://translate.googleapis.com/translate_a/single",
+                data={**params, "q": src},
+                timeout=TRANSLATE_TIMEOUT,
+                retries=1,
+            )
+        resp.raise_for_status()
+        data = resp.json()
+        parts = data[0] or []
+        translated = "".join(
+            p[0] for p in parts if isinstance(p, list) and p and p[0]
+        ).strip()
+        detected = str(data[2] or "").lower() if len(data) > 2 else ""
+    except Exception as e:  # noqa: BLE001
+        _TRANSLATE_FAILS += 1
+        if _TRANSLATE_FAILS >= 5:
+            print("  ⚠️ Перевод отключён до конца запуска: 5 сбоев подряд")
+        else:
+            print(f"  ⚠️ Перевод не удался ({type(e).__name__}) — публикуем оригинал")
+        result = src
+    else:
+        _TRANSLATE_FAILS = 0
+        # Перевод пуст или текст уже на целевом языке — оставляем оригинал
+        result = (
+            src
+            if (not translated or detected.startswith(target.lower()))
+            else translated
+        )
+
+    _TRANSLATE_CACHE[cache_key] = result
+    return result
+
+
 def process_tweet(item, sent_ids, stats=None):
-    author = item.get("author", {}).get("name", "Unknown") if isinstance(item.get("author"), dict) else "Unknown"
+    author = (
+        item.get("author", {}).get("name", "Unknown")
+        if isinstance(item.get("author"), dict)
+        else "Unknown"
+    )
     text = item.get("text")
     tweet_id = str(item.get("id"))
 
@@ -1179,34 +1330,61 @@ def process_tweet(item, sent_ids, stats=None):
     # Фильтр репостов: чужие посты, перепощенные monitored-аккаунтом, не публикуются
     if SKIP_RETWEETS and is_retweet(item, raw_text):
         print(f"⏭ Твит {tweet_id} — ретвит чужого поста, пропущен")
-        save_sent_id(tweet_id)   # чтобы не проверять его при каждом запуске
+        save_sent_id(tweet_id)  # чтобы не проверять его при каждом запуске
         _inc(stats, "retweets")
         return
 
     # Фильтр реплаев: ответы другим пользователям не публикуются
     if SKIP_REPLIES and is_reply(item, raw_text):
         print(f"⏭ Твит {tweet_id} — ответ (реплай), пропущен")
-        save_sent_id(tweet_id)   # чтобы не проверять его при каждом запуске
+        save_sent_id(tweet_id)  # чтобы не проверять его при каждом запуске
         _inc(stats, "replies")
         return
 
     # Фильтр по стоп-фразам: твит пропускается, ID помечается как обработанный
     if any(phrase.lower() in raw_text.lower() for phrase in BLOCK_PHRASES):
         print(f"⏭ Твит {tweet_id} отфильтрован по стоп-фразе")
-        save_sent_id(tweet_id)   # чтобы не проверять его при каждом запуске
+        save_sent_id(tweet_id)  # чтобы не проверять его при каждом запуске
         _inc(stats, "filtered")
         return
 
     tweet_url = item.get("url") or f"https://x.com/{author}/status/{tweet_id}"
 
-    # Вырезаем ссылки t.co и подчищаем лишние пробелы
-    clean_text = TCO_RE.sub("", raw_text).strip()
-    clean_text = re.sub(r" {2,}", " ", clean_text)
+    # Переводим текст твита на TRANSLATE_TO (translate_text): при сбое
+    # вернётся оригинал. Фильтры выше обязаны работать по ОРИГИНАЛУ:
+    # стоп-фразы в config английские, в переводе их уже не найти.
+    display_text = translate_text(raw_text)
+
+    # Вырезаем ссылки t.co и подчищаем лишние пробелы — и в публикуемом
+    # тексте, и в оригинале для цитаты
+    clean_text = re.sub(r" {2,}", " ", TCO_RE.sub("", display_text)).strip()
+    original_clean = re.sub(r" {2,}", " ", TCO_RE.sub("", raw_text)).strip()
     safe_text = html.escape(clean_text)
+
+    # Оригинал прячется под разворачиваемую цитату, когда показан перевод
+    # (TRANSLATE_SHOW_ORIGINAL в config.py)
+    if (
+        TRANSLATE_SHOW_ORIGINAL
+        and clean_text
+        and original_clean
+        and original_clean != clean_text
+    ):
+        original_quote = f"<blockquote expandable>Оригинал: {html.escape(original_clean)}</blockquote>"
+    else:
+        original_quote = ""
+
+    body_text = safe_text
+    if original_quote:
+        candidate = f"{body_text}\n\n{original_quote}"
+        # Пост с медиа уходит подписью (лимит Telegram 1024): если вместе
+        # с цитатой он перестаёт влезать, Telegram отрежет подпись посреди
+        # тега и разметка сломается — тогда показываем только перевод
+        if len(candidate) <= CAPTION_SAFE:
+            body_text = candidate
 
     formatted_post = (
         f"🐦 <b>Новый пост от @{html.escape(author)}</b>\n\n"
-        f"{safe_text}\n\n"
+        f"{body_text}\n\n"
         f"🔗 <a href='{tweet_url}'>Открыть оригинал в X</a>"
     )
 
@@ -1215,7 +1393,9 @@ def process_tweet(item, sent_ids, stats=None):
 
     media_files = []
     if media_list:
-        print(f"🖼️  Медиа: {len(media_list)} шт. ({', '.join(t for _, t, _ in media_list)})")
+        print(
+            f"🖼️  Медиа: {len(media_list)} шт. ({', '.join(t for _, t, _ in media_list)})"
+        )
         media_files = download_media_list(media_list)
         if not media_files:
             print("📝 Ни одно медиа не скачалось — отправим текстом")
@@ -1244,14 +1424,19 @@ def process_tweet(item, sent_ids, stats=None):
         poll_options = resolve_poll(item, tweet_id)
 
         if poll_options and clean_text:
-            print(f"📊 Это опрос, {len(poll_options)} вариантов — публикуем двумя постами")
+            print(
+                f"📊 Это опрос, {len(poll_options)} вариантов — публикуем двумя постами"
+            )
 
+            # Варианты опроса приходят из fxtwitter/syndication на языке
+            # оригинала — переводим их тем же translate_text (кэш общий)
+            poll_options = [translate_text(opt) for opt in poll_options]
             options_html = "\n".join(
                 f"{n}. {html.escape(opt)}" for n, opt in enumerate(poll_options, 1)
             )
             poll_text_post = (
                 f"🐦 <b>Новый пост от @{html.escape(author)}</b>\n\n"
-                f"{safe_text}\n\n"
+                f"{body_text}\n\n"
                 f"📊 <b>Варианты ответов:</b>\n{options_html}\n\n"
                 f"🔗 <a href='{tweet_url}'>Открыть оригинал в X</a>"
             )
@@ -1264,7 +1449,9 @@ def process_tweet(item, sent_ids, stats=None):
                 # sendPoll не прошёл даже после ретраев — fallback на один обычный
                 # пост с вариантами (как раньше публиковался текст твита), чтобы
                 # опрос не потерялся совсем. Считаем как обычный текстовый пост.
-                print("  ⚠️ sendPoll не удался — публикую одним текстовым постом с вариантами")
+                print(
+                    "  ⚠️ sendPoll не удался — публикую одним текстовым постом с вариантами"
+                )
                 sent_ok = send_telegram_message(poll_text_post)
                 sent_kind = "sent_text"
         else:
@@ -1274,18 +1461,29 @@ def process_tweet(item, sent_ids, stats=None):
             article = resolve_article(item, tweet_id)
 
             if article:
-                print("📄 Это лонгрид (X Article) — публикуем с заголовком и превью под цитатой")
+                print(
+                    "📄 Это лонгрид (X Article) — публикуем с заголовком и превью под цитатой"
+                )
 
                 # Шапка: автор, затем текст твита (если он есть), затем заголовок статьи
                 head = f"🐦 <b>Новый пост от @{html.escape(author)}</b>\n\n"
                 if clean_text:
-                    head += f"{safe_text}\n\n"
-                head += f"📄 <b>{html.escape(article['title'])}</b>\n"
+                    head += f"{body_text}\n\n"
+                article_title = translate_text(article["title"])
+                head += f"📄 <b>{html.escape(article_title)}</b>\n"
 
                 # Превью статьи — под разворачиваемой цитатой Telegram
-                # (<blockquote expandable>): текст скрыт и раскрывается по нажатию
-                preview = _trim_preview(article["preview"], ARTICLE_PREVIEW_LIMIT)
-                quote = f"<blockquote expandable>{html.escape(preview)}</blockquote>" if preview else ""
+                # (<blockquote expandable>): текст скрыт и раскрывается по нажатию.
+                # Заголовок и превью приходят из fxtwitter/syndication на языке
+                # оригинала — переводим их тем же translate_text
+                preview = _trim_preview(
+                    translate_text(article["preview"]), ARTICLE_PREVIEW_LIMIT
+                )
+                quote = (
+                    f"<blockquote expandable>{html.escape(preview)}</blockquote>"
+                    if preview
+                    else ""
+                )
                 suffix = f"\n\n🔗 <a href='{tweet_url}'>Открыть оригинал в X</a>"
                 body = head + quote + suffix
 
@@ -1295,7 +1493,11 @@ def process_tweet(item, sent_ids, stats=None):
                 while len(body) > CAPTION_SAFE and preview:
                     over = len(body) - CAPTION_SAFE
                     preview = _trim_preview(preview, max(len(preview) - over - 32, 0))
-                    quote = f"<blockquote expandable>{html.escape(preview)}</blockquote>" if preview else ""
+                    quote = (
+                        f"<blockquote expandable>{html.escape(preview)}</blockquote>"
+                        if preview
+                        else ""
+                    )
                     body = head + quote + suffix
 
                 # Обложка картинкой — только если пост влезает в лимит подписи;
@@ -1305,7 +1507,9 @@ def process_tweet(item, sent_ids, stats=None):
                     print("  🖼️ Скачиваем обложку статьи...")
                     media_path = download_media(article["cover"], "photo")
 
-                sent_ok = send_telegram_message(body, media_path, "photo" if media_path else None)
+                sent_ok = send_telegram_message(
+                    body, media_path, "photo" if media_path else None
+                )
                 sent_kind = "sent_article"
             elif re.search(r"https?://\S+", raw_text):
                 # Не лонгрид, но в тексте была ссылка: в X она рисуется карточкой
@@ -1315,17 +1519,28 @@ def process_tweet(item, sent_ids, stats=None):
                 card = resolve_card(item, tweet_id)
 
                 if card:
-                    print(f"📰 Это твит-ссылка ({card['domain'] or 'карточка'}) — публикуем с заголовком и описанием под цитатой")
+                    print(
+                        f"📰 Это твит-ссылка ({card['domain'] or 'карточка'}) — публикуем с заголовком и описанием под цитатой"
+                    )
 
                     # Шапка: автор, затем текст твита (если он есть), затем заголовок статьи
                     head = f"🐦 <b>Новый пост от @{html.escape(author)}</b>\n\n"
                     if clean_text:
-                        head += f"{safe_text}\n\n"
-                    head += f"📰 <b>{html.escape(card['title'])}</b>\n"
+                        head += f"{body_text}\n\n"
+                    card_title = translate_text(card["title"])
+                    head += f"📰 <b>{html.escape(card_title)}</b>\n"
 
-                    # Описание карточки — под разворачиваемой цитатой Telegram
-                    description = _trim_preview(card["description"], CARD_DESCRIPTION_LIMIT)
-                    quote = f"<blockquote expandable>{html.escape(description)}</blockquote>" if description else ""
+                    # Описание карточки — под разворачиваемой цитатой Telegram.
+                    # Заголовок и описание приходят из API на языке оригинала —
+                    # переводим их тем же translate_text
+                    description = _trim_preview(
+                        translate_text(card["description"]), CARD_DESCRIPTION_LIMIT
+                    )
+                    quote = (
+                        f"<blockquote expandable>{html.escape(description)}</blockquote>"
+                        if description
+                        else ""
+                    )
                     domain = card["domain"] or "открыть статью"
                     suffix = (
                         f"\n\n🔗 <a href='{card['url']}'>{html.escape(domain)}</a>"
@@ -1337,8 +1552,14 @@ def process_tweet(item, sent_ids, stats=None):
                     # готовую HTML-строку резать нельзя, укорачиваем исходный текст
                     while len(body) > CAPTION_SAFE and description:
                         over = len(body) - CAPTION_SAFE
-                        description = _trim_preview(description, max(len(description) - over - 32, 0))
-                        quote = f"<blockquote expandable>{html.escape(description)}</blockquote>" if description else ""
+                        description = _trim_preview(
+                            description, max(len(description) - over - 32, 0)
+                        )
+                        quote = (
+                            f"<blockquote expandable>{html.escape(description)}</blockquote>"
+                            if description
+                            else ""
+                        )
                         body = head + quote + suffix
 
                     # Картинка карточки — только если пост влезает в лимит подписи
@@ -1347,7 +1568,9 @@ def process_tweet(item, sent_ids, stats=None):
                         print("  🖼️ Скачиваем картинку карточки...")
                         media_path = download_media(card["image"], "photo")
 
-                    sent_ok = send_telegram_message(body, media_path, "photo" if media_path else None)
+                    sent_ok = send_telegram_message(
+                        body, media_path, "photo" if media_path else None
+                    )
                     sent_kind = "sent_link"
                 else:
                     # Ссылка была, но карточки нет (или API не отдали) — обычный текст
@@ -1361,7 +1584,7 @@ def process_tweet(item, sent_ids, stats=None):
     if sent_ok:
         # ID сохраняем ТОЛЬКО после успешной отправки.
         # Если упало (сеть/прокси/Telegram) — не сохраняем, и следующий запуск
-        # (окно перекрытия OVERLAP_MIN) повторит попытку.
+        # (окно перекрывается на OVERLAP_MIN) повторит попытку.
         save_sent_id(tweet_id)
         _inc(stats, sent_kind)
         print(f"✅ Обработан твит {tweet_id}\n")
